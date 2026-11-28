@@ -1,13 +1,19 @@
-"""DFlash / DSpark speculative decoding module (MTP draft layers + Markov + ConfidenceHead).
+"""DFlash / DSpark 投机解码模块（MTP 块并行草稿网络 + 低秩 Markov 偏置 + ConfidenceHead）。
 
-Design:
-- Collects concatenated target-layer features from the main model, projects them via
-  `projection -> projection_norm -> main_kv_proj`, and writes main-token keys into each
-  DFlash layer's SWA ring cache (`update_main_cache`).
-- During decode, embeds `[golden_token, noise_token, ..., noise_token]` (length `dspark_block_size`),
-  runs `num_nextn_predict_layers` mHC + DFlashAttention + DeepSeekMoE layers in parallel,
-  applies optional low-rank Markov bias (`markov_w1 -> markov_w2`) and `ConfidenceHead`
-  (`sigmoid(cat([hidden, markov_emb]) @ W / T)`) to propose `num_drafts` tokens per step.
+【教学导读】
+传统的 Multi-Token Prediction (MTP) 往往需要串行自回归跑多个草稿步，而 DeepSeek-V4.1 的 DFlash/DSpark
+采用**单次块并行前向 + 串行轻量 Markov 采样**的两阶段设计：
+1. **阶段一：主模型特征缓存写入 (`update_main_cache`)**
+   当主模型执行 Prefill 或验证已接受 Token 时，抽取主模型多层特征拼接后投影为每个 DFlash 层的 Key，
+   存入 `dflash_caches` 的 SWA 环形缓冲区。
+2. **阶段二：块并行草稿提议 (`propose`)**
+   - 构造长度为 `block_len` 的输入块 `[golden_token, noise_token, ..., noise_token]`（首个是已确认的
+     golden token，后面填固定噪声占位符 `dspark_noise_token_id`）。
+   - 一次性并行通过 `num_nextn_predict_layers` 层 `DFlashDecoderLayer`（内部注意力允许块内各位置互相看到，
+     并同时关注窗口内的主模型历史 Key）。
+   - 得到块内各位置的隐状态 `hidden_3d[:, step_i, :]` 后，按步依次叠加基于上一步采样词 `prev_tokens` 的
+     **低秩 Markov 转移偏置 (`markov_w1 -> markov_w2`)**，从而在无需重跑 Transformer 层的前提下引入相邻词依赖！
+   - 同时由 `ConfidenceHead` 输出每步草稿被主模型接受的置信度估计。
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ from mini_deepinfer.layers.primitives import RMSNorm
 
 
 class ConfidenceHead(nn.Module):
-    """Predicts acceptance probability `sigmoid(cat([hidden, markov_emb]) @ W / T)`."""
+    """草稿置信度预测头：计算接受概率 `sigmoid(cat([hidden, markov_emb]) @ W / T)`。"""
 
     def __init__(self, hidden_size: int, markov_rank: int, temperature: float = 1.0) -> None:
         super().__init__()

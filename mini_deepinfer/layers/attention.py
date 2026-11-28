@@ -1,15 +1,19 @@
-"""DeepSeek-V4.1 MLA + SWA/CA Hybrid Compressed Attention and DFlash Draft Attention.
+"""DeepSeek-V4.1 MLA + SWA/CA 混合压缩注意力与 DFlash 草稿注意力。
 
-Faithfully implements:
-- Query LoRA (`Wq.A -> RMSNorm -> Wq.B -> RoPE(tail)`)
-- SWA branch (`Wkv_swa -> RMSNorm -> RoPE(tail) -> SWARingCache`)
-- CA branch (`KVCompressor` C1/C2 -> Paged `ca_cache`, shared across layers via `SharedLayerTopology`)
-- Sparse Indexer (`MQAIndexer`, shared across layers + Candidate Blocks)
-- Unified softmax over `[SWA keys | CA keys | learnable attention sink]`
-- Conjugate RoPE on the trailing `qk_rope_head_dim` dims of attention context
-- Grouped `Wv` einsum (`o_groups` groups) + `out_proj`
-- YoCo consumer `shared_hidden` & prefill SWA suffix truncation
-- `DFlashAttention`: main-token key cache update + fixed-stride draft attention.
+【教学导读】
+本模块是 DeepSeek-V4.1 注意力机制的核心实现，融合了以下关键设计：
+1. **MLA (Multi-head Latent Attention) 极简 K=V 共享形态**：
+   在 V4.1 中，存入缓存的每个 Key 向量本身就是 `[latent (kv_lora_rank) | rope (qk_rope_head_dim)]`；
+   计算注意力时，`K` 和 `V` 直接使用同一个向量（`_mla_attend_single_query`），加权求和得到 `context` 后，
+   先对尾部的 `qk_rope_head_dim` 施加**共轭逆旋转 (`conjugate=True`)** 消除绝对角度，再通过分组 `Wv` (`einsum`) 恢复出输出特征。
+2. **SWA（局部滑动窗口）+ CA（远距压缩注意力）+ Attention Sink 统一 Softmax**：
+   每个 Query Token 同时看到：
+   - 局部高分辨率的 SWA Keys（最近 `sliding_window` 个未压缩 Token）
+   - 远距压缩的 CA Keys（经 `KVCompressor` C1/C2 压缩并由 `MQAIndexer` 稀疏选出的 Top-K 压缩块）
+   - 每个头 1 个可学习的 `attn_sink` 标量（参与 Softmax 分母以吸收冗余注意力概率，但不贡献 Value 向量）。
+3. **跨层共享与 YoCo (You Only Cache Once)**：
+   - 仅 KV 源层拥有 `KVCompressor`，仅 Index 源层拥有 `MQAIndexer`，消费层通过 `CrossLayerRuntime` 与共享缓存零拷贝复用。
+   - 在 YoCo 消费半区 (`layer_id >= n_prefill_layer`)，所有层的压缩 KV 均由首个 YoCo 消费层捕获的 `shared_hidden` 投影而来。
 """
 
 from __future__ import annotations
@@ -34,9 +38,10 @@ def _mla_attend_single_query(
     softmax_scale: float,
     attn_sink: torch.Tensor | None,  # [num_heads]
 ) -> torch.Tensor:
-    """MLA attention where K and V share the exact same compressed vector `[latent | rope]`.
+    """单 Query Token 的 MLA 注意力核（K 与 V 共享同一组压缩向量 `keys`）。
 
-    Returns context `[num_heads, head_dim]` in `q.dtype`.
+    若提供了 `attn_sink [num_heads]`，则将其拼接在 logits 最后一列共同做 Softmax，
+    随后丢弃最后一列概率（即 Sink 只分走注意力权重，对应的隐式零向量不计入加权和）。
     """
     num_heads, head_dim = q.shape
     if keys.shape[0] == 0:
@@ -44,7 +49,7 @@ def _mla_attend_single_query(
 
     logits = (q.float() @ keys.float().T) * softmax_scale  # [H, K]
     if attn_sink is not None:
-        # Learnable attention sink absorbs excess probability mass without contributing a value vector.
+        # 可学习 Attention Sink：在 Softmax 分母中增加 exp(attn_sink[h])，再切片去掉最后一列 [..., :-1]
         sink_col = attn_sink.float().unsqueeze(-1)  # [H, 1]
         probs = torch.cat((logits, sink_col), dim=-1).softmax(dim=-1)[..., :-1]  # [H, K]
     else:
@@ -53,7 +58,7 @@ def _mla_attend_single_query(
 
 
 class V4AttentionBase(nn.Module):
-    """Shared MLA Q/Wv/O projection, RoPE, and attention sink plumbing."""
+    """主模型 `V4Attention` 与投机层 `DFlashAttention` 共用的 MLA Q/Wv/O 投影与共轭 RoPE 基类。"""
 
     def __init__(self, cfg: V41Config, layer_id: int, rope_theta: float, use_yarn: bool) -> None:
         super().__init__()
@@ -77,21 +82,20 @@ class V4AttentionBase(nn.Module):
             yarn=cfg.rope_scaling if use_yarn else None,
         )
 
-        # Query low-rank projection: hidden -> q_lora_rank -> RMSNorm -> num_heads * head_dim
+        # Query 低秩投影链：hidden_size -> q_lora_rank -> RMSNorm -> num_heads * head_dim
         self.q_a_proj = nn.Linear(cfg.hidden_size, cfg.q_lora_rank, bias=False)
         self.q_a_norm = RMSNorm(cfg.q_lora_rank, eps=cfg.rms_norm_eps)
         self.q_b_proj = nn.Linear(cfg.q_lora_rank, self.num_heads * self.head_dim, bias=False)
 
-        # Grouped Wv projection + output projection (mirrors V4AttentionBase._wv_and_o_proj)
+        # 分组 Wv 吸收投影 + 输出投影 out_proj：将 num_heads 分为 o_groups 组做块对角投影
         self.wv_weight = nn.Parameter(torch.empty((self.o_groups, self.o_head_dim, self.wv_group_dim)))
         self.out_proj = nn.Linear(self.o_groups * self.o_head_dim, cfg.hidden_size, bias=False)
 
-        # Per-head learnable attention sink (initialized to 0, matching attn_sink_init_value=0)
+        # 每个注意力头独立的 Attention Sink 参数（初始化为 0.0）
         self.attn_sink = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
 
     def _wv_and_o_proj(self, context: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Apply conjugate RoPE to context tail, grouped Wv einsum, and out_proj."""
-        # Rotate trailing qk_rope_head_dim back by -theta(pos_q) before Wv projection.
+        """对注意力输出 `context` 的尾部维度施加共轭逆旋转 (`-theta`)，再经分组 `Wv` 与 `out_proj` 输出。"""
         context = self.rotary_emb.apply_tail(context, positions, conjugate=True)
         total_q = context.shape[0]
         grouped = context.reshape(total_q, self.o_groups, self.wv_group_dim)
@@ -161,24 +165,26 @@ class V4Attention(V4AttentionBase):
         total_q = hidden_states.shape[0]
         positions = input_metadata.positions
 
-        # 1. Project Q
+        # 1. 低秩投影 Query 并对尾部 qk_rope_head_dim 维度施加 RoPE
         q_a = self.q_a_norm(self.q_a_proj(hidden_states))
         q = self.q_b_proj(q_a).view(total_q, self.num_heads, self.head_dim)
         q = self.rotary_emb.apply_tail(q, positions)
 
-        # 2. Project SWA KV (load cached history BEFORE storing to prevent ring-wrap overwrite!)
+        # 2. 投影局部滑动窗口 SWA KV（注意：必须在写入环形缓存前先读取历史 SWA，防止长 Chunk 环绕覆盖！）
         kv_swa = self.kv_swa_norm(self.wkv_swa(hidden_states))
         kv_swa = self.rotary_emb.apply_tail(kv_swa, positions)
 
-        # 3. Compressed CA KV (source layer compresses & stores; consumers reuse source cache)
+        # 3. 远距压缩 CA KV 分支（源层负责压缩并写入分页缓存，消费层零拷贝复用源层缓存）
         topk_indices: torch.Tensor | None = None
         if self.has_packed_kv:
+            # YoCo 消费层不再从本层 hidden_states 投影压缩 KV，而是统一复用首个 YoCo 消费层的 shared_hidden
             kv_input = cross_layer_runtime.shared_hidden if (self.is_yoco_consumer and cross_layer_runtime.shared_hidden is not None) else hidden_states
             if self.is_kv_source:
                 assert self.compressor is not None
                 pre_rope_per_seq = self.compressor.forward_and_store(kv_input, kv_cache, input_metadata)
                 cross_layer_runtime.pre_rope_kv[self.layer_id] = pre_rope_per_seq
 
+            # 若启用稀疏注意力：Index 源层计算 Top-K 压缩块下标，Index 消费层直接从 CrossLayerRuntime 读取
             if self.is_sparse:
                 if self.is_index_source:
                     assert self.indexer is not None
@@ -190,15 +196,15 @@ class V4Attention(V4AttentionBase):
                 else:
                     topk_indices = cross_layer_runtime.topk_indices[self.index_source_id]
 
-        # 4. Core MLA attention over [SWA keys | CA keys] + learnable sink
+        # 4. 执行核心 MLA 注意力：对 [SWA 局部 Keys | CA 远距压缩 Keys | Attention Sink] 做统一 Softmax
         context = torch.empty((total_q, self.num_heads, self.head_dim), dtype=hidden_states.dtype, device=hidden_states.device)
         for seq_idx, seq in enumerate(input_metadata.seqs):
             qs = input_metadata.cu_seqlens_q[seq_idx]
             qe = input_metadata.cu_seqlens_q[seq_idx + 1]
-            # Assemble [cached history SWA keys | incoming chunk SWA keys] BEFORE updating ring cache.
+            # 先从环形缓存读取窗口内的历史 SWA Keys，再拼接本步新增的 SWA Keys，最后才更新环形缓存
             min_swa_pos = max(0, seq.past_len - self.window_size + 1)
             cached_swa = kv_cache.load_swa_range(seq.state_slot, min_swa_pos, seq.past_len)
-            swa_seq_keys = torch.cat((cached_swa, kv_swa[qs:qe]), dim=0)  # covers [min_swa_pos, seq.seqlen_k)
+            swa_seq_keys = torch.cat((cached_swa, kv_swa[qs:qe]), dim=0)  # 覆盖绝对位置 [min_swa_pos, seq.seqlen_k)
             kv_cache.store_swa(seq.state_slot, positions[qs:qe], kv_swa[qs:qe])
 
             ca_seq_keys: torch.Tensor | None = None
@@ -206,7 +212,7 @@ class V4Attention(V4AttentionBase):
                 max_c = seq.seqlen_k // self.compress_ratio
                 ca_seq_keys = kv_cache.load_ca(seq.block_table, max_c)
 
-            # YoCo prefill SWA truncation floor (when enabled in consumer layers during prefill).
+            # YoCo Prefill 局部窗口截断下界（当设置了 yoco_keep_tokens 时，消费层仅保留末尾窗口）
             yoco_floor = 0
             if input_metadata.is_prompt and self.is_yoco_consumer and input_metadata.yoco_keep_tokens is not None:
                 yoco_floor = max(0, seq.seqlen_k - input_metadata.yoco_keep_tokens)
@@ -215,14 +221,14 @@ class V4Attention(V4AttentionBase):
                 t = qs + local_i
                 pos = int(positions[t].item())
 
-                # SWA visible keys: [max(yoco_floor, pos - window_size + 1) .. pos]
+                # (a) 切片获取当前位置 pos 可见的 SWA 局部 Keys: [max(yoco_floor, pos - window_size + 1) .. pos]
                 swa_lo = max(yoco_floor, pos - self.window_size + 1)
                 if swa_lo <= pos:
                     keys_swa = swa_seq_keys[swa_lo - min_swa_pos : pos - min_swa_pos + 1]
                 else:
                     keys_swa = swa_seq_keys[:0]
 
-                # CA visible keys (sparse top-k or dense causal)
+                # (b) 获取当前位置 pos 可见的 CA 远距压缩 Keys（稀疏 Top-K 选择或稠密因果前缀）
                 if self.has_packed_kv and ca_seq_keys is not None and ca_seq_keys.shape[0] > 0:
                     if topk_indices is not None:
                         sel = topk_indices[t]
@@ -237,7 +243,7 @@ class V4Attention(V4AttentionBase):
 
                 context[t] = _mla_attend_single_query(q[t], keys, self.softmax_scale, self.attn_sink)
 
-        # 5. Conjugate RoPE + grouped Wv + out_proj
+        # 5. 对 context 尾部施加共轭逆旋转 (-theta)，再经分组 Wv 与 out_proj 得到注意力层输出
         return self._wv_and_o_proj(context, positions)
 
 

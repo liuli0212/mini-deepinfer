@@ -1,16 +1,20 @@
-"""Paged CA/ICA KV caches, SWA ring caches, C2 compressor state caches, and block allocator.
+"""混合分页 KV/状态缓存池 (`KVCachePool`)、单层缓存视图 (`LayerKVCache`) 与物理块分配器。
 
-Faithfully models DeepSeek-V4.1's hybrid cache hierarchy:
-1. `swa_cache`: per-sequence ring buffer `[num_slots, swa_ring_size, head_dim]`
-   (extra `max_backtracking_tokens` capacity supports speculative rollback).
-2. `ca_cache`: paged block pool `[num_blocks, compressed_block_size, head_dim]`
-   addressed via per-sequence `block_table` (allocated only on KV source layers;
-   consumer layers alias their KV source layer's cache!).
-3. `ca_state`: per-sequence ring buffer `[num_slots, state_ring_size, 2, head_dim]`
-   storing `(score, latent)` pairs for C2 gated softmax compression across chunks/steps.
-4. `ica_cache`: paged block pool `[num_blocks, compressed_block_size, index_head_dim]`
-   storing sparse indexer keys (allocated only on index-K source layers).
-5. `dflash_swa_cache`: per-layer SWA ring cache for DFlash/MTP speculative layers.
+【教学导读】
+DeepSeek-V4.1 的 KV Cache 并非单一的传统表格，而是由 **5 类异构缓存** 协同组成的混合存储体系：
+1. **`swa_cache`（局部滑动窗口环形缓存）**：
+   形状 `[max_num_seqs, swa_ring_size, head_dim]`，按序列槽位 `state_slot` 寻址，通过 `pos % swa_ring_size`
+   循环覆写。为了支持投机解码被拒时的零拷贝回滚，环大小额外增加了 `max_backtracking_tokens` 余量。
+2. **`ca_cache`（远距压缩 KV 分页块池，Paged Attention）**：
+   形状 `[num_blocks, block_size // compress_ratio, head_dim]`，通过每个序列的页表 `block_table` 按需分配物理块。
+   **跨层零拷贝**：仅在 KV 源层分配物理 Tensor，消费层的 `LayerKVCache.ca_cache` 直接指向源层同一个 Tensor！
+3. **`ca_state`（C2 压缩器跨步状态环形缓存）**：
+   形状 `[max_num_seqs, state_ring_size, 2, head_dim]`，保存最近若干位置的 `(score, latent)`，
+   使得跨 Chunked Prefill 边界和逐 Token Decode 时的偶-奇配对压缩与全量 Prefill 严格一致。
+4. **`ica_cache`（稀疏索引器 Key 分页块池）**：
+   形状 `[num_blocks, block_size // compress_ratio, index_head_dim]`，仅在 index-K 源层分配，供 `MQAIndexer` 检索。
+5. **`dflash_caches`（DFlash 投机层专属 SWA 环形缓存）**：
+   保存主模型目标层投影出的历史 Key 以及当前步临时写入的草稿 Key。
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from mini_deepinfer.config import V41Config
 
 
 class BlockAllocator:
-    """Simple free-list allocator for physical KV cache blocks and sequence state slots."""
+    """基于空闲栈 (Free-List) 的 O(1) 物理缓存块 / 序列状态槽位分配器。"""
 
     def __init__(self, num_items: int) -> None:
         if num_items <= 0:

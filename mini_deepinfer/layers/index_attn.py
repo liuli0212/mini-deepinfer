@@ -1,17 +1,18 @@
-"""Sparse MQA Indexer with Candidate Block filtering and cross-layer sharing.
+r"""稀疏 MQA 索引器 (Sparse MQA Indexer)：支持 Candidate Blocks 粗筛与跨层共享。
 
-Design:
-- `q_idx`: `[total_q, index_n_heads, index_head_dim]` projected from normalized `q_a`,
-  with RoPE on the trailing `qk_rope_head_dim` dimensions.
-- `k_idx`: `[num_compressed, index_head_dim]` projected from pre-RoPE compressed KV
-  via `KProject` (linear + RMSNorm) + RoPE, stored in `kv_cache.ica_cache`.
-- Score formula per `(query t, compressed key j)`:
-      `score(t, j) = sum_h weights_proj(x_t)[h] * relu(q_idx[t, h] · k_idx[j])`
-- Candidate blocks:
-  - Candidate source layer reduces `score` into max-pooled blocks of size
-    `candidate_block_size` and selects `candidate_topk_blocks` winning blocks.
-  - Downstream layers restrict scoring / top-k selection to keys inside those
-    candidate blocks, drastically cutting long-context indexing cost.
+【教学导读】
+当上下文很长时，让每个 Query 对所有压缩 KV 做注意力计算仍然代价高昂。
+DeepSeek-V4.1 引入了轻量的 `MQAIndexer`，从全部历史压缩 Key 中为每个 Query 动态挑选最重要的 Top-K 个：
+1. **轻量级 MQA 打分公式**：
+   - Query 端：复用注意力层的低秩 `q_a_normed`，经 `q_b` 投影出 `index_n_heads` 个小头 `[total_q, H_idx, D_idx]`，并施加尾部 RoPE。
+   - Key 端：所有头共享同一个 `k_idx [num_compressed, D_idx]`（即 MQA 形式），存储在 `ica_cache` 中。
+   - 非负激活加权求和：
+     $$\text{score}(t, j) = \sum_{h=1}^{H_{\text{idx}}} w_{t, h} \cdot \text{ReLU}(q_{t, h} \cdot k_j)$$
+     其中 $w_{t, h}$ 是由当前 Token 隐状态动态预测的头权重。
+2. **两级层次化检索（Candidate Blocks 粗筛 -> Top-K 精筛）**：
+   - **粗筛源层 (`is_candidate_source=True`)**：将全量打分按块大小 `candidate_block_size` 做 Max-Pooling，
+     选出得分最高的 `candidate_topk_blocks` 个候选块写入 `cross_layer_runtime.candidate_blocks`。
+   - **下游层 (`uses_candidate_blocks=True`)**：仅在候选块覆盖的压缩 Key 子集内挑选 `index_topk`，省去全量扫描。
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from mini_deepinfer.layers.primitives import RotaryEmbedding
 
 
 class MQAIndexer(nn.Module):
-    """DeepSeek-V4.1 sparse attention indexer."""
+    """DeepSeek-V4.1 稀疏注意力索引器。"""
 
     def __init__(
         self,

@@ -1,4 +1,17 @@
-"""Continuous Batching + Chunked Prefill scheduler."""
+"""支持 Continuous Batching（连续批处理）与 Chunked Prefill（分块预填充）的请求调度器。
+
+【教学导读】
+`Scheduler` 维护三条队列：`waiting`（等待准入）、`running`（正在执行）、`finished`（已完成）。
+在每个引擎步 `schedule()` 中遵循两级优先级策略：
+1. **准入控制 (`_admit_waiting`)**：只要 `running` 序列数未达 `max_num_seqs` 且还有空闲的 `state_slot`，
+   就从 `waiting` 队首移入 `running`，分配专属的环形缓存槽位 `state_slot`。
+2. **第一优先级：Chunked Prefill**：
+   若 `running` 中存在尚未完成 Prompt 预填充的请求 (`SeqStatus.PREFILLING`)，则在总 Token 预算
+   `max_num_batched_tokens` 内为它们切分本步要处理的 Prompt 分块长度 `chunk`，并提前按需分配物理 KV 块。
+3. **第二优先级：Batch Decode / 投机验证**：
+   当所有运行中序列都已完成 Prefill 进入 `SeqStatus.DECODING` 后，将它们打包进同一个 Decode 批次；
+   每个序列本步送入主模型的 Token 数为 `1 (已确认的 golden token) + len(pending_draft_tokens) (候选草稿)`。
+"""
 
 from __future__ import annotations
 
@@ -13,10 +26,10 @@ from mini_deepinfer.engine.metadata import SamplingParams
 
 
 class SeqStatus(Enum):
-    WAITING = "waiting"
-    PREFILLING = "prefilling"
-    DECODING = "decoding"
-    FINISHED = "finished"
+    WAITING = "waiting"  # 排队等待分配 state_slot
+    PREFILLING = "prefilling"  # 正在分块执行 Prompt 预填充
+    DECODING = "decoding"  # 已完成 Prefill，正在自回归或投机解码
+    FINISHED = "finished"  # 生成结束，已释放所有物理块与槽位
 
 
 @dataclass

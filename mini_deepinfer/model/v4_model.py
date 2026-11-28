@@ -1,4 +1,19 @@
-"""DeepSeek-V4.1 full CausalLM model combining mHC, V4Attention, MoE, Engram, YoCo, and DFlash."""
+"""DeepSeek-V4.1 完整主模型实现：组装 mHC、Engram、V4Attention、DeepSeekMoE、YoCo 与 DFlash。
+
+【教学导读】
+本模块展示了单层 `DeepseekV41DecoderLayer` 与完整主干 `DeepseekV41Model` 的精确数据流：
+1. **单层内部执行顺序 (`DeepseekV41DecoderLayer.forward`)**：
+   - **上一步延迟合并 (`mhc_post`)**：将上一子层（或词嵌入扩展）的输出并入 `[N, hc_mult, H]` 多路残差干道 `trunk`。
+   - **Engram 介入点**：若本层配置了 `EngramLayer`，此时直接对多路干道 `trunk` 做 N-gram 哈希查表与门控融合。
+   - **Attention 前置聚合 (`hc_attn.pre_norm_forward`)**：将多路干道加权坍缩为单路 `attn_in [N, H]`，
+     同时在此处捕获 DFlash 目标层特征以及首个 YoCo 消费层的 `shared_hidden`。
+   - **混合注意力 (`self_attn`)**：执行 MLA + SWA/CA + 稀疏 Indexer 注意力。
+   - **FFN 前置合并与聚合 (`mhc_post -> hc_ffn.pre_norm_forward`)**：将 `attn_out` 写回干道并再次坍缩为 `ffn_in`。
+   - **MoE 专家计算 (`mlp`)**：执行 `DeepSeekMoE`，并将输出与 `HCLazyPostData` 留给下一层开头合并。
+2. **DFlash 跨层特征抽取**：
+   主模型前向结束时，将 `dspark_target_layer_ids`（例如第 3、4、5 层）捕获的 `attn_in` 拼接后，
+   调用 `dflash.update_main_cache` 写入 DFlash 专属的 SWA 环形缓存。
+"""
 
 from __future__ import annotations
 
@@ -28,7 +43,7 @@ from mini_deepinfer.model.dflash import DFlashModule
 
 
 class DeepseekV41DecoderLayer(nn.Module):
-    """One DeepSeek-V4.1 decoder layer: mHC (+ optional Engram) -> V4Attention -> mHC -> DeepSeekMoE."""
+    """DeepSeek-V4.1 单个 Transformer 解码器层：mHC (+ 可选 Engram) -> V4Attention -> mHC -> DeepSeekMoE。"""
 
     def __init__(
         self,

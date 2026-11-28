@@ -1,4 +1,18 @@
-"""Mini-DeepInfer LLM Engine: ties together V4.1 model, paged caches, scheduler, sampler, and DFlash."""
+"""Mini-DeepInfer 核心推理引擎：串联 V4.1 模型、混合分页缓存池、调度器、采样器与 DFlash 投机解码。
+
+【教学导读】
+`MiniLLMEngine` 是整个推理系统的总控室，其最核心的方法是单步驱动函数 `step()`：
+1. 调用 `scheduler.schedule()` 取出本步要执行的 Prefill 分块批次或 Decode 验证批次。
+2. 调用 `_build_metadata()` 将批次内各序列拼装为扁平的 `InputMetadata`（含位置编码与 Engram N-gram 回溯窗口）。
+3. 调用 `model.forward()` 完成主模型前向传播（若开启投机解码，顺带更新 DFlash 的主模型特征缓存）。
+4. **若为 Prefill 批次**：推进各请求的 `prefilled_len`；仅对刚刚走完最后一个 Prompt Chunk 的请求计算 Logits 并采样出首个生成 Token。
+5. **若为 Decode 批次**：一次性算出每个序列 `[pending_token] + pending_draft_tokens` 的全部 Logits，
+   调用 `verify_speculative_tokens` 验证草稿：
+   - 更新新的有效缓存长度 `new_past_len = past_len + 1 + n_accepted`；
+   - 调用 `cache_pool.trim_blocks()` 回收被拒绝草稿占用的多余物理分页块（而 SWA 环缓存和 C2 状态环缓存会在下一步自动从新的 `past_len` 处覆盖写入，实现**零拷贝状态回滚**！）；
+   - 将最后发射的 1 个 Token 设为下一轮的 `pending_token`（即下一轮的 Golden Token）。
+6. 调用 `_propose_dflash()`：对所有处于 `DECODING` 状态的活跃序列运行 `dflash.propose()`，并行生成下一轮的候选草稿 `pending_draft_tokens`。
+"""
 
 from __future__ import annotations
 

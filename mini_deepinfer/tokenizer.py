@@ -1,4 +1,12 @@
-"""Zero-dependency byte-level tokenizer for offline Mac/Linux experiments."""
+"""零外部依赖的 UTF-8 字节级分词器 (ByteTokenizer)。
+
+【教学导读】
+为了保证教学与调试过程完全离线、无需从 HuggingFace 下载几百 MB 的词表文件，
+本模块采用确定性的 UTF-8 字节映射方案：
+- 预留 Token ID `0..15` 给特殊控制符（`0=BOS`, `1=EOS`, `2=PAD`, `3=DFlash NOISE` 等）。
+- 将任意 UTF-8 文本的原始字节 `0..255` 平移映射到 Token ID `16..271`。
+这样无论是英文、中文还是代码，都可以 100% 无损编解码 (Round-trip)。
+"""
 
 from __future__ import annotations
 
@@ -6,11 +14,7 @@ from pathlib import Path
 
 
 class ByteTokenizer:
-    """UTF-8 byte tokenizer reserving IDs 0..15 for special tokens (BOS/EOS/PAD/NOISE).
-
-    Maps raw bytes 0..255 to token IDs 16..271 so any UTF-8 text (English, Chinese,
-    code, etc.) round-trips cleanly without external tokenizer downloads.
-    """
+    """UTF-8 字节分词器：预留 0..15 为特殊 Token，16..271 对应 UTF-8 字节 0..255。"""
 
     BYTE_OFFSET = 16
 

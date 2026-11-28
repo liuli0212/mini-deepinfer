@@ -1,11 +1,15 @@
-"""DeepSeek-V4.1 Mixture-of-Experts (MoE) layer.
+r"""DeepSeek-V4.1 混合专家层 (Mixture-of-Experts, DeepSeekMoE)。
 
-Faithfully matches `vendor/DeepGEMM/tests/test_mega_gate.py` & `v4_modules/moe.py`:
-- Router scoring: `scores = sqrt(softplus(x @ W_gate^T))` (`scoring_func == "sqrtsoftplus"`)
-- Top-k selection: `noaux_tc` using `scores + e_score_correction_bias` for ranking,
-  and raw `scores` gathered at top-k indices, normalized and scaled by `routed_scaling_factor`
-- Routed experts: SwiGLU with `swiglu_limit` clamp
-- Shared experts: `ReplicatedSharedExpert` summed with routed expert outputs.
+【教学导读】
+DeepSeek-V4.1 的 MoE 在经典细粒度路由专家 + 共享专家架构上做了三处关键改进：
+1. **`sqrtsoftplus` 路由非线性**：
+   不再使用 Softmax 或 Sigmoid，而是使用 $\text{scores} = \sqrt{\text{softplus}(x W_{\text{gate}}^T)}$，
+   使得专家打分既保持平滑非负，又避免了指数增长带来的梯度饱和。
+2. **`noaux_tc` 无辅助损失负载均衡偏置 (`e_score_correction_bias`)**：
+   选 Top-K 专家时，按 `scores + e_score_correction_bias` 排序（偏置仅影响谁被选中）；
+   但计算加权和时，使用的是选中专家的**原始 `scores`** 归一化并乘以 `routed_scaling_factor`。
+3. **带截断的 SwiGLU (`swiglu_with_clamp`)**：
+   路由专家与共享专家均对激活值施加截断保護，防止异常 Token 导致激活溢出。
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from mini_deepinfer.layers.primitives import swiglu_with_clamp
 
 
 class DeepSeekMoE(nn.Module):
-    """Pure-PyTorch DeepSeek-V4.1 MoE with sqrtsoftplus gate, bias-corrected top-k, and shared experts."""
+    """纯 PyTorch 实现的 DeepSeek-V4.1 MoE 层（含 sqrtsoftplus 门控、偏置修正 Top-K 与共享专家）。"""
 
     def __init__(
         self,

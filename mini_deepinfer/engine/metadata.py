@@ -1,4 +1,11 @@
-"""Runtime metadata, sequence state, sampling parameters, and cross-layer state."""
+"""推理引擎运行时元数据：采样参数、序列步进描述、Varlen 批次打包与跨层瞬态容器。
+
+【教学导读】
+现代推理引擎（如 vLLM / DeepInfer）不会将不同长度的序列 Pad 成矩形 `[batch, max_len]`，
+而是将同一批次内所有序列的输入 Token 紧密拼接成一维扁平向量 `[total_q]`（即 **Varlen / Ragged Batch**），
+配合累积长度数组 `cu_seqlens_q` 标记每个序列的起止边界。
+这样做的好处是：**全量 Prefill、Chunked Prefill、单 Token Decode 与多 Token 投机验证可以共用完全相同的模型前向接口**。
+"""
 
 from __future__ import annotations
 
@@ -9,14 +16,14 @@ import torch
 
 @dataclass
 class SamplingParams:
-    """Per-request sampling configuration."""
+    """单个生成请求的采样超参数配置。"""
 
-    max_tokens: int = 32
-    temperature: float = 0.0  # 0.0 -> deterministic greedy decoding
-    top_k: int = -1  # -1 disables top-k filtering
-    top_p: float = 1.0
-    ignore_eos: bool = False
-    seed: int = 0
+    max_tokens: int = 32  # 最大生成的新 Token 数量
+    temperature: float = 0.0  # 采样温度：<= 0.0 表示确定性贪婪解码 (Greedy Decoding)
+    top_k: int = -1  # Top-K 采样阈值（-1 表示不启用）
+    top_p: float = 1.0  # Top-P (Nucleus) 核采样阈值
+    ignore_eos: bool = False  # 是否忽略 EOS 结束符强制生成满 max_tokens
+    seed: int = 0  # 请求级确定性随机数种子
 
 
 @dataclass

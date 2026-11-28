@@ -1,8 +1,19 @@
-"""DeepSeek-V4.1 configuration parsing and cross-layer sharing topology.
+"""DeepSeek-V4.1 模型配置解析与跨层共享拓扑 (SharedLayerTopology) 校验。
 
-Compatible with the HuggingFace DeepSeek-V4.1 `config.json` schema (such as
-`DeepSeek-V4.1-Flash-1017/config.json`) while remaining compact and runnable
-on Mac (CPU / MPS) and Linux (CPU / CUDA).
+【教学导读】
+本模块负责将 HuggingFace 格式的 `config.json` 解析为强类型的 `V41Config`，
+并在初始化阶段完成两项最核心的架构推导与编译期检查：
+1. **逐层注意力规格推导 (`LayerAttnSpec`)**：
+   根据每层的 `compress_ratios[l]`（0 = 纯 SWA 局部滑动窗口；1 = C1 无损压缩/全量；
+   2 = C2 门控 Softmax 2合1 压缩）推导该层是否持有压缩 KV、是否启用稀疏索引、以及 RoPE 基频。
+2. **跨层共享拓扑构建与校验 (`SharedLayerTopology`)**：
+   DeepSeek-V4.1 为了大幅降低 KV Cache 显存和长上下文检索开销，允许多个相邻层共享：
+   - 压缩 KV 缓存 (`ca_cache`)
+   - 稀疏索引器 Key 缓存 (`ica_cache`)
+   - 稀疏索引器选出的 Top-K 索引 (`topk_indices`)
+   并且必须满足严格的**分段细化包含关系 (Segmented Refinement)**：
+       `index-topk 共享段 ⊆ index-K 共享段 ⊆ KV 共享段`
+   同时任何 KV 共享不得跨越 YoCo (You Only Cache Once) 边界层 `n_prefill_layer`。
 """
 
 from __future__ import annotations
@@ -15,36 +26,43 @@ from typing import Any
 
 @dataclass(frozen=True)
 class RoPEScalingConfig:
+    """YaRN (Yet another RoPE extensioN) 上下文窗口扩展配置。"""
+
     rope_type: str = "yarn"
-    factor: float = 4.0
-    beta_fast: float = 32.0
-    beta_slow: float = 1.0
-    original_max_position_embeddings: int = 1024
+    factor: float = 4.0  # 扩展倍数 s = L_ext / L_orig
+    beta_fast: float = 32.0  # 高频边界旋转周期数（高于此频率不插值，直接外推）
+    beta_slow: float = 1.0  # 低频边界旋转周期数（低于此频率做线性位置插值）
+    original_max_position_embeddings: int = 1024  # 预训练原始最大上下文长度
 
 
 @dataclass(frozen=True)
 class LayerAttnSpec:
-    """Per-layer attention configuration derived from `compress_ratios`."""
+    """单层注意力机制的派生规格（由 `compress_ratios[layer_id]` 自动推导）。"""
 
     layer_id: int
-    compress_ratio: int  # 0 = pure SWA window layer, 1 = C1 full/sparse, 2 = C2 gated compressed
-    use_swa: bool
-    has_packed_kv: bool
-    is_sparse: bool
-    index_topk: int
-    rope_theta: float
-    use_yarn: bool
+    compress_ratio: int  # 0 = 纯 SWA 滑动窗口层, 1 = C1 压缩层(1:1), 2 = C2 门控压缩层(2:1)
+    use_swa: bool  # V4.1 所有主模型层均包含 SWA 局部滑动窗口分支
+    has_packed_kv: bool  # 是否拥有远距压缩 KV 分支 (compress_ratio > 0)
+    is_sparse: bool  # 是否启用 MQA 稀疏索引器选择 Top-K 压缩 KV
+    index_topk: int  # 稀疏注意力每个 Query 选取的压缩 Key 数量
+    rope_theta: float  # SWA 层使用标准 rope_theta，压缩层使用更大的 compress_rope_theta
+    use_yarn: bool  # 压缩层启用 YaRN 长上下文频率混合
 
 
 @dataclass(frozen=True)
 class SharedLayerTopology:
-    """Static cross-layer sharing topology (`index-topk ⊆ index-K ⊆ KV`) + candidate blocks.
+    """静态跨层共享拓扑（编译期确定，运行时零拷贝复用）。
 
-    Topology mapping:
-    - `layer_kv_map[l]` -> nearest preceding KV source layer `s <= l`
-    - `layer_index_k_map[l]` -> nearest preceding index-K source layer `s <= l`
-    - `layer_index_module_map[l]` -> nearest preceding index-topk source layer `s <= l`
-    - `candidate_source_map[l]` -> candidate block source layer (if layer `l` uses/produces candidate blocks)
+    【核心概念：源层 (Source Layer) 与消费层 (Consumer Layer)】
+    - 若 `map[l] == l`，说明第 `l` 层是**源层 (Producer/Source)**，负责实际计算并写入缓存。
+    - 若 `map[l] == s (s < l)`，说明第 `l` 层是**消费层 (Consumer)**，不拥有对应投影权重，
+      而是直接零拷贝复用源层 `s` 的缓存或计算结果。
+
+    四类映射关系：
+    - `layer_kv_map[l]` -> 第 `l` 层复用的最近前置 KV 源层 `s <= l`
+    - `layer_index_k_map[l]` -> 第 `l` 层复用的最近前置 index-K 源层 `s <= l`
+    - `layer_index_module_map[l]` -> 第 `l` 层复用的最近前置 index-topk 源层 `s <= l`
+    - `candidate_source_map[l]` -> 为第 `l` 层提供粗筛候选块 (Candidate Blocks) 的源层 ID
     """
 
     layer_kv_map: tuple[int, ...]
@@ -81,7 +99,9 @@ class SharedLayerTopology:
 
 
 def _build_source_map(source_ids: list[int], n_layer: int, ratios: list[int]) -> tuple[int, ...]:
-    """Map every compressed layer (ratio > 0) to the nearest preceding source <= layer."""
+    """将每个压缩层 (`ratios[l] > 0`) 映射到离它最近的前置源层 `s <= l`。
+    纯 SWA 层 (`ratios[l] == 0`) 不参与压缩 KV 共享，映射回自身 `l`。
+    """
     if not source_ids:
         return tuple(range(n_layer))
     ids = sorted(source_ids)
@@ -98,6 +118,7 @@ def _build_source_map(source_ids: list[int], n_layer: int, ratios: list[int]) ->
 
 
 def _validate_segmented(name: str, layer_map: tuple[int, ...]) -> None:
+    """校验共享映射是否构成连续分段（即不能出现跳跃回指更早源层的情况）。"""
     last_src = None
     for l, src in enumerate(layer_map):
         if src == l:
@@ -107,6 +128,10 @@ def _validate_segmented(name: str, layer_map: tuple[int, ...]) -> None:
 
 
 def _validate_refines(fine_name: str, fine: tuple[int, ...], coarse_name: str, coarse: tuple[int, ...]) -> None:
+    """校验细粒度映射 `fine` 是否严格细化粗粒度映射 `coarse`。
+    例如：若两层共享 `index-topk`，则它们必须处于同一个 `index-K` 共享段内；
+    若两层共享 `index-K`，则它们必须处于同一个 `KV` 共享段内。
+    """
     for l, f_src in enumerate(fine):
         if coarse[f_src] != coarse[l]:
             raise ValueError(
@@ -218,7 +243,8 @@ class V41Config:
 
         self.kv_lora_rank = self.head_dim - self.qk_rope_head_dim
         main_ratios = self.compress_ratios[: self.num_hidden_layers]
-        # YoCo boundary: first layer with compress_ratio == 1 (or num_hidden_layers if none).
+        # YoCo (You Only Cache Once) 边界层：第一个 compress_ratio == 1 的主模型层。
+        # 在此边界之前的层称为 Producer Half，在此边界及之后的层称为 Consumer Half（共享同源 hidden_states 投影 KV）。
         self.n_prefill_layer = next((i for i, r in enumerate(main_ratios) if r == 1), self.num_hidden_layers)
 
         for lid in self.engram_layer_ids:
@@ -246,26 +272,31 @@ class V41Config:
         self.shared_topology = self._build_and_validate_topology(main_ratios)
 
     def _build_and_validate_topology(self, main_ratios: list[int]) -> SharedLayerTopology:
+        """构建并校验 `index-topk ⊆ index-K ⊆ KV` 跨层共享拓扑及 Candidate Blocks 关系。"""
         n = self.num_hidden_layers
         kv_map = _build_source_map(self.kv_source_layer_ids, n, main_ratios)
         idx_k_sources = self.index_k_source_layer_ids if self.index_k_source_layer_ids is not None else self.kv_source_layer_ids
         idx_k_map = _build_source_map(idx_k_sources, n, main_ratios)
         idx_map = _build_source_map(self.index_source_layer_ids, n, main_ratios)
 
+        # 1. 校验三组映射各自构成连续不交错的分段
         _validate_segmented("kv", kv_map)
         _validate_segmented("index-k", idx_k_map)
         _validate_segmented("index-topk", idx_map)
+        # 2. 校验分段细化链：index-topk 细化 index-k，index-k 细化 kv
         _validate_refines("index-topk", idx_map, "index-k", idx_k_map)
         _validate_refines("index-k", idx_k_map, "kv", kv_map)
 
-        # Share-KV must not cross the YoCo boundary.
+        # 3. 跨层 KV 共享不得跨越 YoCo 边界层（Producer 与 Consumer 半区隔离）
         if self.n_prefill_layer < n and kv_map[self.n_prefill_layer] != self.n_prefill_layer:
             raise ValueError(f"share-kv crosses YoCo boundary at layer {self.n_prefill_layer}")
 
+        # 4. 同一 KV 共享段内的源层与消费层必须具有相同的压缩率 (C1 或 C2)
         for l in range(n):
             if kv_map[l] != l and main_ratios[l] != main_ratios[kv_map[l]]:
                 raise ValueError(f"Layer {l} and its KV source {kv_map[l]} must have identical compress_ratio")
 
+        # 5. 构建 Candidate Blocks 粗筛映射（由指定的 candidate_source_layer_id 产出候选块供后续同压缩率层复用）
         candidate_map: dict[int, int] = {}
         c_src = self.candidate_source_layer_id
         if c_src is not None:

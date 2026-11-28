@@ -1,4 +1,20 @@
-"""Deterministic sampler and speculative verification (greedy & exact rejection sampling)."""
+r"""确定性采样器与投机解码拒绝采样验证 (`verify_speculative_tokens`)。
+
+【教学导读】
+投机解码 (Speculative Decoding) 的核心数学承诺是：**加速推理的同时，绝不改变主模型原本的输出分布**。
+本模块的 `verify_speculative_tokens` 接收主模型在 `[golden_token, draft_1, ..., draft_K]` 共 `K+1` 个位置
+并行算出的 `target_logits [K+1, vocab_size]`，分两种模式验证：
+1. **贪婪模式 (`temperature <= 0`)**：
+   逐个对比主模型 `argmax(target_logits[k])` 与草稿 `draft_tokens[k]`：
+   - 若相等，接受该草稿并继续检查下一个；
+   - 若不等，直接输出主模型的 `argmax` 作为修正 Token 并立即终止本轮验证（后续草稿全部作废）；
+   - 若全部 `K` 个草稿均匹配，则额外从最后一个位置 `target_logits[K]` 免费采样出 1 个 **Bonus Token**（单步吐出 `K+1` 个 Token！）。
+2. **随机采样模式 (`temperature > 0`，Leviathan et al., 2023 拒绝采样)**：
+   设主模型分布为 $p(x)$，草稿模型分布为 $q(x)$，对第 $k$ 个草稿词 $d_k$：
+   - 以概率 $\min\left(1, \frac{p(d_k)}{q(d_k)}\right)$ 接受 $d_k$；
+   - 一旦拒绝，从残差修正分布 $p'(x) = \text{norm}(\max(0, p(x) - q(x)))$ 中重采样 1 个修正词并终止本轮验证。
+   可以严格证明，最终产出的 Token 服从与主模型直接采样完全一致的概率分布 $p(x)$。
+"""
 
 from __future__ import annotations
 
