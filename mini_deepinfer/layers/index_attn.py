@@ -1,0 +1,178 @@
+"""Sparse MQA Indexer with Candidate Block filtering and cross-layer sharing.
+
+Design:
+- `q_idx`: `[total_q, index_n_heads, index_head_dim]` projected from normalized `q_a`,
+  with RoPE on the trailing `qk_rope_head_dim` dimensions.
+- `k_idx`: `[num_compressed, index_head_dim]` projected from pre-RoPE compressed KV
+  via `KProject` (linear + RMSNorm) + RoPE, stored in `kv_cache.ica_cache`.
+- Score formula per `(query t, compressed key j)`:
+      `score(t, j) = sum_h weights_proj(x_t)[h] * relu(q_idx[t, h] · k_idx[j])`
+- Candidate blocks:
+  - Candidate source layer reduces `score` into max-pooled blocks of size
+    `candidate_block_size` and selects `candidate_topk_blocks` winning blocks.
+  - Downstream layers restrict scoring / top-k selection to keys inside those
+    candidate blocks, drastically cutting long-context indexing cost.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from mini_deepinfer.config import V41Config
+from mini_deepinfer.engine.cache import LayerKVCache
+from mini_deepinfer.engine.metadata import CrossLayerRuntime, InputMetadata
+from mini_deepinfer.layers.compress import KProject
+from mini_deepinfer.layers.primitives import RotaryEmbedding
+
+
+class MQAIndexer(nn.Module):
+    """DeepSeek-V4.1 sparse attention indexer."""
+
+    def __init__(
+        self,
+        cfg: V41Config,
+        layer_id: int,
+        compress_ratio: int,
+        rotary_emb: RotaryEmbedding,
+        *,
+        is_index_k_source: bool,
+        is_candidate_source: bool,
+        uses_candidate_blocks: bool,
+        candidate_source_layer_id: int | None,
+    ) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        self.compress_ratio = compress_ratio
+        self.n_head = cfg.index_n_heads
+        self.head_dim = cfg.index_head_dim
+        self.topk_tokens = cfg.index_topk
+        self.rotary_emb = rotary_emb
+        self.is_index_k_source = is_index_k_source
+        self.is_candidate_source = is_candidate_source
+        self.uses_candidate_blocks = uses_candidate_blocks
+        self.candidate_source_layer_id = candidate_source_layer_id
+        self.candidate_topk_blocks = cfg.candidate_topk_blocks
+        self.candidate_block_size = cfg.candidate_block_size
+
+        self.q_b = nn.Linear(cfg.q_lora_rank, self.n_head * self.head_dim, bias=False)
+        self.weights_proj = nn.Linear(cfg.hidden_size, self.n_head, bias=False)
+        self.k_project = KProject(cfg.head_dim, self.head_dim, eps=cfg.rms_norm_eps) if is_index_k_source else None
+
+    def store_index_k(
+        self,
+        pre_rope_per_seq: list[torch.Tensor],
+        kv_cache: LayerKVCache,
+        input_metadata: InputMetadata,
+    ) -> None:
+        """Project and store new compressed index keys into `kv_cache.ica_cache`."""
+        if not self.is_index_k_source:
+            return
+        assert self.k_project is not None
+        r = self.compress_ratio
+        for seq, pre_rope in zip(input_metadata.seqs, pre_rope_per_seq, strict=True):
+            c_start = seq.past_len // r
+            n_new_c = pre_rope.shape[0]
+            if n_new_c == 0:
+                continue
+            k_norm = self.k_project(pre_rope)
+            c_positions = torch.arange(c_start, c_start + n_new_c, dtype=torch.long, device=pre_rope.device) * r
+            k_rope = self.rotary_emb.apply_tail(k_norm, c_positions)
+            kv_cache.store_ica(seq.block_table, c_start, k_rope)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,  # [total_q, hidden_size]
+        q_a_normed: torch.Tensor,  # [total_q, q_lora_rank]
+        kv_cache: LayerKVCache,
+        input_metadata: InputMetadata,
+        cross_layer_runtime: CrossLayerRuntime,
+    ) -> torch.Tensor:
+        """Compute top-k compressed key indices `[total_q, topk_tokens]` (int64, -1 = invalid)."""
+        device = hidden_states.device
+        total_q = hidden_states.shape[0]
+        r = self.compress_ratio
+
+        q_idx = self.q_b(q_a_normed).view(total_q, self.n_head, self.head_dim)
+        q_idx = self.rotary_emb.apply_tail(q_idx, input_metadata.positions)
+        weights = self.weights_proj(hidden_states).float()  # [total_q, n_head]
+
+        topk_out = torch.full((total_q, self.topk_tokens), -1, dtype=torch.long, device=device)
+        cand_blocks_out = (
+            torch.full((total_q, self.candidate_topk_blocks), -1, dtype=torch.long, device=device)
+            if self.is_candidate_source
+            else None
+        )
+        upstream_cand = (
+            cross_layer_runtime.candidate_blocks[self.candidate_source_layer_id]
+            if self.uses_candidate_blocks and self.candidate_source_layer_id is not None
+            else None
+        )
+
+        for seq_idx, seq in enumerate(input_metadata.seqs):
+            qs = input_metadata.cu_seqlens_q[seq_idx]
+            qe = input_metadata.cu_seqlens_q[seq_idx + 1]
+            max_c = seq.seqlen_k // r
+            if max_c == 0:
+                continue
+
+            # Load all compressed index keys [0..max_c) for this sequence.
+            k_seq = kv_cache.load_ica(seq.block_table, max_c).float()  # [max_c, head_dim]
+            q_seq = q_idx[qs:qe].float()  # [seqlen_q, n_head, head_dim]
+            w_seq = weights[qs:qe]  # [seqlen_q, n_head]
+
+            # MQA ReLU logits: [seqlen_q, n_head, max_c] -> weighted sum over heads -> [seqlen_q, max_c].
+            dots = torch.einsum("qhd,kd->qhk", q_seq, k_seq)
+            scores = (F.relu(dots) * w_seq.unsqueeze(-1)).sum(dim=1)  # [seqlen_q, max_c]
+
+            # Causal visibility per query token: compressed keys [0 .. (pos + 1) // r).
+            q_positions = input_metadata.positions[qs:qe]  # [seqlen_q]
+            valid_lens = (q_positions + 1) // r  # [seqlen_q]
+            key_ids = torch.arange(max_c, device=device)
+            causal_mask = key_ids.unsqueeze(0) < valid_lens.unsqueeze(1)  # [seqlen_q, max_c]
+
+            if upstream_cand is not None:
+                # Restrict to keys falling inside upstream candidate blocks.
+                seq_cand = upstream_cand[qs:qe]  # [seqlen_q, candidate_topk_blocks]
+                bs = self.candidate_block_size
+                cand_mask = torch.zeros_like(causal_mask)
+                for q_local in range(qe - qs):
+                    blks = seq_cand[q_local]
+                    valid_blks = blks[blks >= 0]
+                    if valid_blks.numel() > 0:
+                        starts = valid_blks * bs
+                        offsets = torch.arange(bs, device=device)
+                        cand_pos = (starts[:, None] + offsets[None, :]).reshape(-1)
+                        cand_pos = cand_pos[cand_pos < int(valid_lens[q_local].item())]
+                        cand_mask[q_local, cand_pos] = True
+                active_mask = causal_mask & cand_mask
+            else:
+                active_mask = causal_mask
+
+            masked_scores = scores.masked_fill(~active_mask, float("-inf"))
+
+            # If candidate source layer, produce max-pooled candidate blocks for downstream layers.
+            if cand_blocks_out is not None:
+                bs = self.candidate_block_size
+                num_blocks = (max_c + bs - 1) // bs
+                pad_len = num_blocks * bs - max_c
+                padded = F.pad(masked_scores, (0, pad_len), value=float("-inf"))
+                block_scores = padded.view(qe - qs, num_blocks, bs).max(dim=-1).values  # [seqlen_q, num_blocks]
+                k_blk = min(self.candidate_topk_blocks, num_blocks)
+                sorted_blk_vals, sorted_blk_idx = torch.sort(block_scores, dim=-1, descending=True, stable=True)
+                blk_vals, blk_idx = sorted_blk_vals[:, :k_blk], sorted_blk_idx[:, :k_blk]
+                blk_idx = torch.where(torch.isfinite(blk_vals), blk_idx, torch.full_like(blk_idx, -1))
+                cand_blocks_out[qs:qe, :k_blk] = blk_idx
+
+            # Select top-k compressed key indices per query with deterministic tie-breaking on equal scores (e.g. ReLU zeros).
+            k_sel = min(self.topk_tokens, max_c)
+            sorted_vals, sorted_idx = torch.sort(masked_scores, dim=-1, descending=True, stable=True)
+            vals, idx = sorted_vals[:, :k_sel], sorted_idx[:, :k_sel]
+            idx = torch.where(torch.isfinite(vals), idx, torch.full_like(idx, -1))
+            topk_out[qs:qe, :k_sel] = idx
+
+        if cand_blocks_out is not None:
+            cross_layer_runtime.candidate_blocks[self.layer_id] = cand_blocks_out
+
+        return topk_out

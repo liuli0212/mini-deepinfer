@@ -1,0 +1,125 @@
+"""Deterministic sampler and speculative verification (greedy & exact rejection sampling)."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from mini_deepinfer.engine.metadata import SamplingParams
+
+
+def _filter_and_softmax(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
+    """Apply temperature, top-k, and top-p filtering to 1D FP32 logits and return probabilities."""
+    scaled = logits.float() / max(params.temperature, 1e-6)
+    if params.top_k > 0 and params.top_k < scaled.numel():
+        top_vals, _ = torch.topk(scaled, k=params.top_k)
+        threshold = top_vals[-1]
+        scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
+
+    probs = scaled.softmax(dim=-1)
+
+    if 0.0 < params.top_p < 1.0:
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        # Keep the first token that pushes cumulative probability >= top_p.
+        remove_mask = (cum_probs - sorted_probs) >= params.top_p
+        sorted_probs = sorted_probs.masked_fill(remove_mask, 0.0)
+        sorted_probs = sorted_probs / sorted_probs.sum().clamp_min(1e-20)
+        probs = torch.zeros_like(probs).scatter_(0, sorted_idx, sorted_probs)
+
+    return probs
+
+
+def sample_token(
+    logits_1d: torch.Tensor,
+    params: SamplingParams,
+    generator: torch.Generator | None = None,
+) -> tuple[int, float]:
+    """Sample one token from 1D logits, returning `(token_id, logprob)`."""
+    log_probs_raw = logits_1d.float().log_softmax(dim=-1)
+    if params.temperature <= 0.0:
+        tok = int(logits_1d.argmax(dim=-1).item())
+        return tok, float(log_probs_raw[tok].item())
+
+    probs = _filter_and_softmax(logits_1d, params).to("cpu")
+    tok = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+    lp = math.log(max(float(probs[tok].item()), 1e-20))
+    return tok, lp
+
+
+def verify_speculative_tokens(
+    target_logits: torch.Tensor,  # [1 + num_drafts, vocab_size]
+    draft_tokens: list[int],
+    draft_probs: torch.Tensor | None,  # [num_drafts, vocab_size] or None
+    params: SamplingParams,
+    generator: torch.Generator | None = None,
+) -> tuple[list[int], list[float], int]:
+    """Verify `draft_tokens` against main-model `target_logits`.
+
+    Guarantees:
+    - Under greedy decoding (`temperature <= 0`), output tokens are 100% identical
+      token-for-token to non-speculative greedy decoding.
+    - Under stochastic decoding (`temperature > 0`), applies exact speculative
+      rejection sampling (Leviathan et al., 2023) preserving the target distribution.
+
+    Returns:
+        `(emitted_tokens, emitted_logprobs, num_accepted_drafts)` where
+        `len(emitted_tokens) == num_accepted_drafts + 1`.
+    """
+    num_drafts = len(draft_tokens)
+    assert target_logits.shape[0] == num_drafts + 1
+
+    emitted: list[int] = []
+    emitted_lps: list[float] = []
+    accepted = 0
+
+    if params.temperature <= 0.0:
+        for k in range(num_drafts):
+            log_p = target_logits[k].float().log_softmax(dim=-1)
+            target_tok = int(target_logits[k].argmax(dim=-1).item())
+            if target_tok == draft_tokens[k]:
+                emitted.append(target_tok)
+                emitted_lps.append(float(log_p[target_tok].item()))
+                accepted += 1
+            else:
+                emitted.append(target_tok)
+                emitted_lps.append(float(log_p[target_tok].item()))
+                return emitted, emitted_lps, accepted
+
+        # All drafts accepted -> emit bonus token from final position.
+        bonus_tok, bonus_lp = sample_token(target_logits[num_drafts], params, generator)
+        emitted.append(bonus_tok)
+        emitted_lps.append(bonus_lp)
+        return emitted, emitted_lps, accepted
+
+    # Stochastic exact speculative rejection sampling.
+    for k in range(num_drafts):
+        p = _filter_and_softmax(target_logits[k], params).to("cpu")
+        d_tok = draft_tokens[k]
+        if draft_probs is not None:
+            q = draft_probs[k].float().to("cpu")
+            q_d = float(q[d_tok].item())
+        else:
+            q = None
+            q_d = 1.0
+        p_d = float(p[d_tok].item())
+        accept_prob = min(1.0, p_d / max(q_d, 1e-12))
+        u = float(torch.rand((), generator=generator).item())
+        if u < accept_prob:
+            emitted.append(d_tok)
+            emitted_lps.append(math.log(max(p_d, 1e-20)))
+            accepted += 1
+        else:
+            residual = (p - q).clamp_min(0.0) if q is not None else p
+            res_sum = float(residual.sum().item())
+            dist = residual / res_sum if res_sum > 1e-12 else p
+            corr_tok = int(torch.multinomial(dist, num_samples=1, generator=generator).item())
+            emitted.append(corr_tok)
+            emitted_lps.append(math.log(max(float(p[corr_tok].item()), 1e-20)))
+            return emitted, emitted_lps, accepted
+
+    bonus_tok, bonus_lp = sample_token(target_logits[num_drafts], params, generator)
+    emitted.append(bonus_tok)
+    emitted_lps.append(bonus_lp)
+    return emitted, emitted_lps, accepted
