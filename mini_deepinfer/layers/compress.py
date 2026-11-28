@@ -88,44 +88,32 @@ class KVCompressor(nn.Module):
             if r == 1:
                 raw_c = latent_all[qs:qe]  # C1 直接 1:1 映射
             else:
-                assert score_all is not None and kv_cache.ca_state is not None
-                state_buf = kv_cache.ca_state
-                ring_size = state_buf.shape[1]
-                s_slot = seq.state_slot
+                # C2 模式 (compress_ratio == 2)：每 2 个相邻 Token [2*k, 2*k+1] 融合成 1 个压缩块
+                assert score_all is not None
                 seq_score = score_all[qs:qe]  # [seqlen_q, head_dim], fp32
                 seq_latent = latent_all[qs:qe].float()  # [seqlen_q, head_dim], fp32
 
                 if n_new_c > 0:
-                    # 组装 [n_new_c, r, head_dim] 配对张量：
-                    # - 若某个成员位置 pos < q_start（在之前的 Step 已算过），从环形缓存 state_buf 读取；
-                    # - 若 pos >= q_start（在当前 Step 的输入 Chunk 中），直接从 seq_score / seq_latent 读取。
-                    pair_scores = torch.empty((n_new_c, r, self.head_dim), dtype=torch.float32, device=hidden_states.device)
-                    pair_latents = torch.empty_like(pair_scores)
-                    for b_off, blk_id in enumerate(range(c_start, c_end)):
-                        base_pos = blk_id * r
-                        for j in range(r):
-                            pos = base_pos + j
-                            if pos < q_start:
-                                r_idx = pos % ring_size
-                                pair_scores[b_off, j] = state_buf[s_slot, r_idx, 0]
-                                pair_latents[b_off, j] = state_buf[s_slot, r_idx, 1]
-                            else:
-                                local_idx = pos - q_start
-                                pair_scores[b_off, j] = seq_score[local_idx]
-                                pair_latents[b_off, j] = seq_latent[local_idx]
-                    # 在配对维度 (dim=1，长度为 2) 上执行门控 Softmax 加权融合
+                    # 若 q_start 为奇数，首对的偶数位 (q_start - 1) 在之前的 Step 已算过，从 ca_state 读取并拼接到头部
+                    if q_start % 2 == 1:
+                        prev_score, prev_latent = kv_cache.load_ca_state(seq.state_slot, q_start - 1)
+                        eff_score = torch.cat((prev_score.unsqueeze(0), seq_score), dim=0)
+                        eff_latent = torch.cat((prev_latent.unsqueeze(0), seq_latent), dim=0)
+                    else:
+                        eff_score = seq_score
+                        eff_latent = seq_latent
+
+                    # 截取完整配对部分并重塑为 [n_new_c, 2, head_dim]，沿配对维 (dim=1) 执行门控 Softmax 加权融合
+                    pair_count = n_new_c * 2
+                    pair_scores = eff_score[:pair_count].reshape(n_new_c, 2, self.head_dim)
+                    pair_latents = eff_latent[:pair_count].reshape(n_new_c, 2, self.head_dim)
                     weights = pair_scores.softmax(dim=1)
                     raw_c = (pair_latents * weights).sum(dim=1).to(hidden_states.dtype)
                 else:
                     raw_c = hidden_states.new_empty((0, self.head_dim))
 
-                # 将当前步尾部的 min(seqlen_q, ring_size) 个 Token 状态持久化到环形缓存，供后续 Step 配对或投机回滚使用
-                store_start = max(q_start, q_end - ring_size)
-                local_start = store_start - q_start
-                pos_arr = torch.arange(store_start, q_end, dtype=torch.long, device=hidden_states.device)
-                ring_slots = pos_arr % ring_size
-                state_buf[s_slot, ring_slots, 0] = seq_score[local_start:]
-                state_buf[s_slot, ring_slots, 1] = seq_latent[local_start:]
+                # 将当前步尾部状态持久化到 ca_state 环形缓存，供后续 Step 配对或投机回滚使用
+                kv_cache.store_ca_state(seq.state_slot, q_start, seq_score, seq_latent)
 
             if n_new_c > 0:
                 pre_rope = self.norm(raw_c)  # [n_new_c, head_dim]

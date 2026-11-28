@@ -81,7 +81,7 @@ class LayerKVCache:
         Slicing the trailing `swa_ring_size` entries guarantees no duplicate ring indices
         in a single scatter write (which would race on GPU/MPS).
         """
-        n = int(positions.shape[0])
+        n = len(positions)
         if n == 0:
             return
         if n > self.swa_ring_size:
@@ -100,7 +100,7 @@ class LayerKVCache:
     def store_ca(self, block_table: list[int], start_c_idx: int, kv_ca: torch.Tensor) -> None:
         """Write `[N_c, head_dim]` compressed KV tokens starting at compressed index `start_c_idx`."""
         assert self.ca_cache is not None
-        n_c = kv_ca.shape[0]
+        n_c = len(kv_ca)
         if n_c == 0:
             return
         cbs = self.compressed_block_size
@@ -125,7 +125,7 @@ class LayerKVCache:
     def store_ica(self, block_table: list[int], start_c_idx: int, index_k: torch.Tensor) -> None:
         """Write `[N_c, index_head_dim]` indexer keys starting at `start_c_idx`."""
         assert self.ica_cache is not None
-        n_c = index_k.shape[0]
+        n_c = len(index_k)
         if n_c == 0:
             return
         cbs = self.compressed_block_size
@@ -146,6 +146,30 @@ class LayerKVCache:
         blk_ids = torch.tensor(block_table[:num_full_blocks], dtype=torch.long, device=self.ica_cache.device)
         gathered = self.ica_cache[blk_ids].reshape(-1, self.ica_cache.shape[-1])
         return gathered[:num_compressed]
+
+    def load_ca_state(self, state_slot: int, pos: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Load cached C2 `(score, latent)` pair at absolute token position `pos`."""
+        assert self.ca_state is not None
+        ring_idx = pos % self.ca_state.shape[1]
+        entry = self.ca_state[state_slot, ring_idx]
+        return entry[0], entry[1]
+
+    def store_ca_state(self, state_slot: int, start_pos: int, scores: torch.Tensor, latents: torch.Tensor) -> None:
+        """Write trailing `[min(L, state_ring_size), head_dim]` C2 `(score, latent)` states into ring slots."""
+        assert self.ca_state is not None
+        n = len(scores)
+        if n == 0:
+            return
+        ring_size = self.ca_state.shape[1]
+        if n > ring_size:
+            offset = n - ring_size
+            start_pos += offset
+            scores = scores[offset:]
+            latents = latents[offset:]
+        pos_arr = torch.arange(start_pos, start_pos + len(scores), dtype=torch.long, device=self.ca_state.device)
+        ring_slots = pos_arr % ring_size
+        self.ca_state[state_slot, ring_slots, 0] = scores.to(self.ca_state.dtype)
+        self.ca_state[state_slot, ring_slots, 1] = latents.to(self.ca_state.dtype)
 
 
 class KVCachePool:
