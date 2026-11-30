@@ -271,19 +271,19 @@ class DFlashAttention(V4AttentionBase):
 
     def forward_drafts(
         self,
-        draft_hiddens: torch.Tensor,  # [num_seqs * block_size, hidden_size]
+        draft_hiddens: torch.Tensor,  # [num_seqs * draft_len, hidden_size]
         kv_cache: LayerKVCache,
         state_slots: list[int],
         base_positions: list[int],  # Accepted prefix length (position of golden token) per seq
-        block_size: int,
+        draft_len: int,
     ) -> torch.Tensor:
-        """Bidirectional/block-parallel draft attention over `[history main SWA keys | block draft keys]`."""
+        """Bidirectional/parallel draft attention over `[history main SWA keys | draft keys]`."""
         num_seqs = len(state_slots)
-        total_d = num_seqs * block_size
+        total_d = num_seqs * draft_len
         device = draft_hiddens.device
 
-        # Positions for each sequence's draft block: [base_pos, base_pos + 1, ..., base_pos + block_size - 1]
-        offsets = torch.arange(block_size, dtype=torch.long, device=device)
+        # Positions for each sequence's draft span: [base_pos, base_pos + 1, ..., base_pos + draft_len - 1]
+        offsets = torch.arange(draft_len, dtype=torch.long, device=device)
         base_t = torch.tensor(base_positions, dtype=torch.long, device=device)
         draft_positions = (base_t[:, None] + offsets[None, :]).reshape(-1)  # [total_d]
 
@@ -295,15 +295,15 @@ class DFlashAttention(V4AttentionBase):
 
         context = torch.empty((total_d, self.num_heads, self.head_dim), dtype=draft_hiddens.dtype, device=device)
         for s_idx, (slot, base_pos) in enumerate(zip(state_slots, base_positions, strict=True)):
-            ds = s_idx * block_size
-            de = ds + block_size
+            ds = s_idx * draft_len
+            de = ds + draft_len
             # Write draft keys to temporary slots starting at base_pos (overwritten on next verified step).
             kv_cache.store_swa(slot, draft_positions[ds:de], kv_draft[ds:de])
 
-            # Attend to up to `window_size` main history keys before `base_pos` + all `block_size` draft keys.
+            # Attend to up to `window_size` main history keys before `base_pos` + all `draft_len` draft keys.
             hist_lo = max(0, base_pos - self.window_size)
-            keys = kv_cache.load_swa_range(slot, hist_lo, base_pos + block_size)
-            for b in range(block_size):
+            keys = kv_cache.load_swa_range(slot, hist_lo, base_pos + draft_len)
+            for b in range(draft_len):
                 context[ds + b] = _mla_attend_single_query(q[ds + b], keys, self.softmax_scale, self.attn_sink)
 
         return self._wv_and_o_proj(context, draft_positions)

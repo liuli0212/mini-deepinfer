@@ -7,7 +7,7 @@
    当主模型执行 Prefill 或验证已接受 Token 时，抽取主模型多层特征拼接后投影为每个 DFlash 层的 Key，
    存入 `dflash_caches` 的 SWA 环形缓冲区。
 2. **阶段二：块并行草稿提议 (`propose`)**
-   - 构造长度为 `block_len` 的输入块 `[golden_token, noise_token, ..., noise_token]`（首个是已确认的
+   - 构造长度为 `draft_len` 的输入序列 `[golden_token, noise_token, ..., noise_token]`（首个是已确认的
      golden token，后面填固定噪声占位符 `dspark_noise_token_id`）。
    - 一次性并行通过 `num_nextn_predict_layers` 层 `DFlashDecoderLayer`（内部注意力允许块内各位置互相看到，
      并同时关注窗口内的主模型历史 Key）。
@@ -93,7 +93,7 @@ class DFlashDecoderLayer(nn.Module):
         kv_cache: LayerKVCache,
         state_slots: list[int],
         base_positions: list[int],
-        block_size: int,
+        draft_len: int,
     ) -> tuple[torch.Tensor, HCLazyPostData | torch.Tensor]:
         if self.hc_enabled:
             assert self.hc_attn is not None and self.hc_ffn is not None
@@ -105,7 +105,7 @@ class DFlashDecoderLayer(nn.Module):
                 trunk = mhc_post(hidden_states, residual.residual, residual.post_mix, residual.comb_res_mix)
                 prev_pre = residual.pre_mix
             attn_in, lazy = self.hc_attn.pre_norm_forward(trunk, prev_pre)
-            attn_out = self.self_attn.forward_drafts(attn_in, kv_cache, state_slots, base_positions, block_size)
+            attn_out = self.self_attn.forward_drafts(attn_in, kv_cache, state_slots, base_positions, draft_len)
 
             trunk = mhc_post(attn_out, lazy.residual, lazy.post_mix, lazy.comb_res_mix)
             ffn_in, lazy = self.hc_ffn.pre_norm_forward(trunk, lazy.pre_mix)
@@ -114,7 +114,7 @@ class DFlashDecoderLayer(nn.Module):
 
         assert self.attn_norm is not None and self.ffn_norm is not None
         res = hidden_states if residual is None else hidden_states + residual  # type: ignore[operator]
-        attn_out = self.self_attn.forward_drafts(self.attn_norm(res), kv_cache, state_slots, base_positions, block_size)
+        attn_out = self.self_attn.forward_drafts(self.attn_norm(res), kv_cache, state_slots, base_positions, draft_len)
         res = res + attn_out
         ffn_out = self.mlp(self.ffn_norm(res))
         return ffn_out, res
@@ -134,7 +134,7 @@ class DFlashModule(nn.Module):
         self.embed_tokens = embed_tokens
         self.lm_head = lm_head
         self.num_layers = cfg.num_nextn_predict_layers
-        self.block_size = cfg.dspark_block_size
+        self.draft_span = cfg.dspark_block_size
         self.noise_token_id = cfg.dspark_noise_token_id
         self.target_layer_ids = list(cfg.dspark_target_layer_ids)
         self.hc_enabled = cfg.hc_enabled
@@ -193,17 +193,17 @@ class DFlashModule(nn.Module):
         """Propose `num_drafts` speculative tokens per sequence in one block-parallel pass."""
         num_seqs = golden_tokens.shape[0]
         device = golden_tokens.device
-        steps = self.block_size - 1 if num_drafts is None else min(num_drafts, self.block_size)
-        block_len = max(steps, 1)
+        steps = self.draft_span - 1 if num_drafts is None else min(num_drafts, self.draft_span)
+        draft_len = max(steps, 1)
 
-        # Build draft input block: [golden_token, noise, noise, ...] of length `block_len`
-        draft_init = torch.full((num_seqs, block_len), self.noise_token_id, dtype=torch.long, device=device)
+        # Build draft input span: [golden_token, noise, noise, ...] of length `draft_len`
+        draft_init = torch.full((num_seqs, draft_len), self.noise_token_id, dtype=torch.long, device=device)
         draft_init[:, 0] = golden_tokens
-        h = self.embed_tokens(draft_init.reshape(-1))  # [num_seqs * block_len, H]
+        h = self.embed_tokens(draft_init.reshape(-1))  # [num_seqs * draft_len, H]
 
         residual: HCLazyPostData | torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
-            h, residual = layer.forward_drafts(h, residual, dflash_caches[i], state_slots, base_positions, block_len)
+            h, residual = layer.forward_drafts(h, residual, dflash_caches[i], state_slots, base_positions, draft_len)
 
         if self.hc_enabled:
             assert isinstance(residual, HCLazyPostData)
@@ -218,9 +218,9 @@ class DFlashModule(nn.Module):
             assert isinstance(residual, torch.Tensor)
             hidden_before_norm = h + residual
 
-        hidden_normed = self.post_norm(hidden_before_norm)  # [num_seqs * block_len, H]
-        hidden_3d = hidden_normed.view(num_seqs, block_len, -1)
-        hidden_pre_3d = hidden_before_norm.view(num_seqs, block_len, -1)
+        hidden_normed = self.post_norm(hidden_before_norm)  # [num_seqs * draft_len, H]
+        hidden_3d = hidden_normed.view(num_seqs, draft_len, -1)
+        hidden_pre_3d = hidden_before_norm.view(num_seqs, draft_len, -1)
 
         prev_tokens = golden_tokens
         draft_ids_list: list[torch.Tensor] = []
