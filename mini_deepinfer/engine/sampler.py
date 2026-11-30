@@ -13,7 +13,14 @@ r"""确定性采样器与投机解码拒绝采样验证 (`verify_speculative_tok
    设主模型分布为 $p(x)$，草稿模型分布为 $q(x)$，对第 $k$ 个草稿词 $d_k$：
    - 以概率 $\min\left(1, \frac{p(d_k)}{q(d_k)}\right)$ 接受 $d_k$；
    - 一旦拒绝，从残差修正分布 $p'(x) = \text{norm}(\max(0, p(x) - q(x)))$ 中重采样 1 个修正词并终止本轮验证。
-   可以严格证明，最终产出的 Token 服从与主模型直接采样完全一致的概率分布 $p(x)$。
+
+   **无损证明（为什么输出分布严格等于 $p(x)$）**：
+   对任意词 $x$，它被最终输出有两条互斥路径：
+   - **路径 A（抽中 $x$ 且被接受）**：概率为 $q(x) \cdot \min\left(1, \frac{p(x)}{q(x)}\right) = \min(p(x), q(x))$；
+   - **路径 B（发生拒绝后重采样选中 $x$）**：
+     总拒绝概率 $P(\text{reject}) = 1 - \sum_v \min(p(v), q(v)) = \sum_v \max(0, p(v) - q(v))$（即代码中的 `res_sum`）。
+     条件概率 $P(\text{重采样选 } x \mid \text{reject}) = \frac{\max(0, p(x) - q(x))}{\text{res\_sum}}$，两者相乘约去 `res_sum`，得 $\max(0, p(x) - q(x))$。
+   两条路径相加：$\min(p(x), q(x)) + \max(0, p(x) - q(x)) = p(x)$，因此输出分布与主模型完全一致。
 """
 
 from __future__ import annotations
@@ -120,6 +127,7 @@ def verify_speculative_tokens(
             q = None
             q_d = 1.0
         p_d = float(p[d_tok].item())
+        # 接受路径概率贡献：q(x) * min(1, p(x)/q(x)) = min(p(x), q(x))
         accept_prob = min(1.0, p_d / max(q_d, 1e-12))
         u = float(torch.rand((), generator=generator).item())
         if u < accept_prob:
@@ -127,6 +135,7 @@ def verify_speculative_tokens(
             emitted_lps.append(math.log(max(p_d, 1e-20)))
             accepted += 1
         else:
+            # 拒绝路径概率贡献：P(reject) * (max(0, p(x)-q(x)) / res_sum)，其中 P(reject) == res_sum 互相约去
             residual = (p - q).clamp_min(0.0) if q is not None else p
             res_sum = float(residual.sum().item())
             dist = residual / res_sum if res_sum > 1e-12 else p
