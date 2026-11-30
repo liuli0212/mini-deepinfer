@@ -166,10 +166,27 @@ def test_indexer_candidate_block_restriction() -> None:
 
     assert 3 in rt.candidate_blocks
     cand_blocks = rt.candidate_blocks[3]  # [24, 2]
-    # Every selected key at consumer layer 4 must belong to one of layer 3's candidate blocks!
+    # Every selected key at consumer layer 4 must belong to one of layer 3's candidate blocks,
+    # and match a full-sequence scan masked to those candidate blocks!
+    k_seq = cache.load_ica(bt, seq_len).float()
+    q_idx = cons_indexer.rotary_emb.apply_tail(
+        cons_indexer.q_b(q_a).view(seq_len, cfg.index_n_heads, cfg.index_head_dim), meta.positions
+    ).float()
+    w_seq = cons_indexer.weights_proj(h).float()
+    full_scores = (torch.relu(torch.einsum("qhd,kd->qhk", q_idx, k_seq)) * w_seq.unsqueeze(-1)).sum(dim=1)
+
     for t in range(seq_len):
         allowed_blks = set(b for b in cand_blocks[t].tolist() if b >= 0)
         for k_id in cons_topk[t].tolist():
             if k_id >= 0:
                 assert (k_id // cfg.candidate_block_size) in allowed_blks
         assert src_topk[t].shape == (cfg.index_topk,)
+
+        allowed_mask = torch.tensor(
+            [(k <= t) and ((k // cfg.candidate_block_size) in allowed_blks) for k in range(seq_len)],
+            dtype=torch.bool,
+        )
+        masked_ref = full_scores[t].masked_fill(~allowed_mask, float("-inf"))
+        ref_vals, ref_idx = torch.sort(masked_ref, descending=True, stable=True)
+        expected = torch.where(torch.isfinite(ref_vals[: cfg.index_topk]), ref_idx[: cfg.index_topk], -1)
+        assert torch.equal(cons_topk[t], expected)

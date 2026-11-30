@@ -118,62 +118,105 @@ class MQAIndexer(nn.Module):
             if max_c == 0:
                 continue
 
-            # Load all compressed index keys [0..max_c) for this sequence.
+            # Load compressed index keys [0..max_c) for this sequence.
             k_seq = kv_cache.load_ica(seq.block_table, max_c).float()  # [max_c, head_dim]
             q_seq = q_idx[qs:qe].float()  # [seqlen_q, n_head, head_dim]
             w_seq = weights[qs:qe]  # [seqlen_q, n_head]
-
-            # MQA ReLU logits: [seqlen_q, n_head, max_c] -> weighted sum over heads -> [seqlen_q, max_c].
-            dots = torch.einsum("qhd,kd->qhk", q_seq, k_seq)
-            scores = (F.relu(dots) * w_seq.unsqueeze(-1)).sum(dim=1)  # [seqlen_q, max_c]
-
-            # Causal visibility per query token: compressed keys [0 .. (pos + 1) // r).
-            q_positions = input_metadata.positions[qs:qe]  # [seqlen_q]
-            valid_lens = (q_positions + 1) // r  # [seqlen_q]
-            key_ids = torch.arange(max_c, device=device)
-            causal_mask = key_ids.unsqueeze(0) < valid_lens.unsqueeze(1)  # [seqlen_q, max_c]
+            valid_lens = (input_metadata.positions[qs:qe] + 1) // r  # [seqlen_q]
 
             if upstream_cand is not None:
-                # Restrict to keys falling inside upstream candidate blocks.
-                seq_cand = upstream_cand[qs:qe]  # [seqlen_q, candidate_topk_blocks]
-                bs = self.candidate_block_size
-                cand_mask = torch.zeros_like(causal_mask)
-                for q_local in range(qe - qs):
-                    blks = seq_cand[q_local]
-                    valid_blks = blks[blks >= 0]
-                    if valid_blks.numel() > 0:
-                        starts = valid_blks * bs
-                        offsets = torch.arange(bs, device=device)
-                        cand_pos = (starts[:, None] + offsets[None, :]).reshape(-1)
-                        cand_pos = cand_pos[cand_pos < int(valid_lens[q_local].item())]
-                        cand_mask[q_local, cand_pos] = True
-                active_mask = causal_mask & cand_mask
+                # Downstream candidate consumer: gather & score ONLY keys inside upstream candidate blocks.
+                self._select_topk_from_candidates(
+                    q_seq,
+                    w_seq,
+                    k_seq,
+                    valid_lens,
+                    upstream_cand[qs:qe],
+                    topk_out[qs:qe],
+                )
             else:
-                active_mask = causal_mask
-
-            masked_scores = scores.masked_fill(~active_mask, float("-inf"))
-
-            # If candidate source layer, produce max-pooled candidate blocks for downstream layers.
-            if cand_blocks_out is not None:
-                bs = self.candidate_block_size
-                num_blocks = (max_c + bs - 1) // bs
-                pad_len = num_blocks * bs - max_c
-                padded = F.pad(masked_scores, (0, pad_len), value=float("-inf"))
-                block_scores = padded.view(qe - qs, num_blocks, bs).max(dim=-1).values  # [seqlen_q, num_blocks]
-                k_blk = min(self.candidate_topk_blocks, num_blocks)
-                sorted_blk_vals, sorted_blk_idx = torch.sort(block_scores, dim=-1, descending=True, stable=True)
-                blk_vals, blk_idx = sorted_blk_vals[:, :k_blk], sorted_blk_idx[:, :k_blk]
-                blk_idx = torch.where(torch.isfinite(blk_vals), blk_idx, torch.full_like(blk_idx, -1))
-                cand_blocks_out[qs:qe, :k_blk] = blk_idx
-
-            # Select top-k compressed key indices per query with deterministic tie-breaking on equal scores (e.g. ReLU zeros).
-            k_sel = min(self.topk_tokens, max_c)
-            sorted_vals, sorted_idx = torch.sort(masked_scores, dim=-1, descending=True, stable=True)
-            vals, idx = sorted_vals[:, :k_sel], sorted_idx[:, :k_sel]
-            idx = torch.where(torch.isfinite(vals), idx, torch.full_like(idx, -1))
-            topk_out[qs:qe, :k_sel] = idx
+                self._select_topk_full(
+                    q_seq,
+                    w_seq,
+                    k_seq,
+                    valid_lens,
+                    max_c,
+                    topk_out[qs:qe],
+                    cand_blocks_out[qs:qe] if cand_blocks_out is not None else None,
+                )
 
         if cand_blocks_out is not None:
             cross_layer_runtime.candidate_blocks[self.layer_id] = cand_blocks_out
 
         return topk_out
+
+    def _select_topk_from_candidates(
+        self,
+        q_seq: torch.Tensor,  # [seqlen_q, n_head, head_dim]
+        w_seq: torch.Tensor,  # [seqlen_q, n_head]
+        k_seq: torch.Tensor,  # [max_c, head_dim]
+        valid_lens: torch.Tensor,  # [seqlen_q]
+        seq_cand: torch.Tensor,  # [seqlen_q, candidate_topk_blocks]
+        out_topk: torch.Tensor,  # [seqlen_q, topk_tokens]
+    ) -> None:
+        """Score and select top-k keys exclusively within upstream candidate blocks (avoids full-sequence MQA)."""
+        bs = self.candidate_block_size
+        offsets = torch.arange(bs, device=q_seq.device)
+
+        for q_local in range(q_seq.shape[0]):
+            valid_len = int(valid_lens[q_local].item())
+            if valid_len == 0:
+                continue
+            blks = seq_cand[q_local]
+            valid_blks = blks[blks >= 0]
+            if valid_blks.numel() == 0:
+                continue
+
+            # Expand candidate block IDs to causal key indices and sort ascending for deterministic tie-breaking.
+            cand_pos = (valid_blks[:, None] * bs + offsets[None, :]).reshape(-1)
+            cand_pos = cand_pos[cand_pos < valid_len]
+            if cand_pos.numel() == 0:
+                continue
+            cand_pos, _ = torch.sort(cand_pos)
+
+            k_cand = k_seq[cand_pos]  # [num_cand, head_dim]
+            dots = torch.einsum("hd,kd->hk", q_seq[q_local], k_cand)  # [n_head, num_cand]
+            scores = (F.relu(dots) * w_seq[q_local].unsqueeze(-1)).sum(dim=0)  # [num_cand]
+
+            k_sel = min(self.topk_tokens, int(cand_pos.numel()))
+            _, sorted_idx = torch.sort(scores, dim=-1, descending=True, stable=True)
+            out_topk[q_local, :k_sel] = cand_pos[sorted_idx[:k_sel]]
+
+    def _select_topk_full(
+        self,
+        q_seq: torch.Tensor,  # [seqlen_q, n_head, head_dim]
+        w_seq: torch.Tensor,  # [seqlen_q, n_head]
+        k_seq: torch.Tensor,  # [max_c, head_dim]
+        valid_lens: torch.Tensor,  # [seqlen_q]
+        max_c: int,
+        out_topk: torch.Tensor,  # [seqlen_q, topk_tokens]
+        out_cand_blocks: torch.Tensor | None,  # [seqlen_q, candidate_topk_blocks]
+    ) -> None:
+        """Score all compressed keys `[0..max_c)` and optionally produce coarse candidate blocks."""
+        dots = torch.einsum("qhd,kd->qhk", q_seq, k_seq)
+        scores = (F.relu(dots) * w_seq.unsqueeze(-1)).sum(dim=1)  # [seqlen_q, max_c]
+
+        key_ids = torch.arange(max_c, device=q_seq.device)
+        causal_mask = key_ids.unsqueeze(0) < valid_lens.unsqueeze(1)  # [seqlen_q, max_c]
+        masked_scores = scores.masked_fill(~causal_mask, float("-inf"))
+
+        if out_cand_blocks is not None:
+            bs = self.candidate_block_size
+            num_blocks = (max_c + bs - 1) // bs
+            pad_len = num_blocks * bs - max_c
+            padded = F.pad(masked_scores, (0, pad_len), value=float("-inf"))
+            block_scores = padded.view(q_seq.shape[0], num_blocks, bs).max(dim=-1).values
+            k_blk = min(self.candidate_topk_blocks, num_blocks)
+            sorted_blk_vals, sorted_blk_idx = torch.sort(block_scores, dim=-1, descending=True, stable=True)
+            blk_vals, blk_idx = sorted_blk_vals[:, :k_blk], sorted_blk_idx[:, :k_blk]
+            out_cand_blocks[:, :k_blk] = torch.where(torch.isfinite(blk_vals), blk_idx, torch.full_like(blk_idx, -1))
+
+        k_sel = min(self.topk_tokens, max_c)
+        sorted_vals, sorted_idx = torch.sort(masked_scores, dim=-1, descending=True, stable=True)
+        vals, idx = sorted_vals[:, :k_sel], sorted_idx[:, :k_sel]
+        out_topk[:, :k_sel] = torch.where(torch.isfinite(vals), idx, torch.full_like(idx, -1))
